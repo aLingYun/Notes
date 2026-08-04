@@ -345,8 +345,8 @@ fn main() {
 
 ```rust
 use tracing::{info, instrument};
-use tracing_error::InstrumentError;
 use anyhow::Context;
+use tracing_subscriber::prelude::*;
 
 #[instrument]
 fn step1() -> Result<(), anyhow::Error> {
@@ -368,11 +368,13 @@ fn run_pipeline() -> Result<(), anyhow::Error> {
 }
 
 fn main() {
-    // 初始化 tracing-error
-    tracing_error::ErrorLayer::fmt().init();
-
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
+    // 正确初始化：Registry + ErrorLayer + fmt Layer 组合
+    tracing_subscriber::Registry::default()
+        .with(tracing_error::ErrorLayer::default())
+        .with(
+            tracing_subscriber::fmt::Layer::default()
+                .with_env_filter("info"),
+        )
         .init();
 
     if let Err(e) = run_pipeline().context("流水线执行失败") {

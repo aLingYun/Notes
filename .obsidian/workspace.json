@@ -4,17 +4,21 @@
     "type": "split",
     "children": [
       {
-        "id": "3fda7e0c12bc6c35",
+        "id": "a4ef912303fca1b7",
         "type": "tabs",
         "children": [
           {
-            "id": "d6b051ac1ab5c8aa",
+            "id": "4dd657bcc4dde633",
             "type": "leaf",
             "state": {
-              "type": "empty",
-              "state": {},
+              "type": "markdown",
+              "state": {
+                "file": "Others/latency_control_design.md",
+                "mode": "preview",
+                "source": false
+              },
               "icon": "lucide-file",
-              "title": "新标签页"
+              "title": "latency_control_design"
             }
           }
         ]
@@ -37,7 +41,9 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": true
+                "autoReveal": true,
+                "showSearch": false,
+                "searchQuery": ""
               },
               "icon": "lucide-folder-closed",
               "title": "文件列表"
@@ -173,7 +179,7 @@
       "command-palette:打开命令面板": false
     }
   },
-  "active": "d6b051ac1ab5c8aa",
+  "active": "4dd657bcc4dde633",
   "lastOpenFiles": [
     "Rust/tracing-让Rust程序开口说话.md",
     "Rust/anyhow-vs-thiserror-应用与库的错误处理选择.md",
