@@ -4,17 +4,17 @@
     "type": "split",
     "children": [
       {
-        "id": "a4ef912303fca1b7",
+        "id": "4522e8de2cc2c721",
         "type": "tabs",
         "children": [
           {
-            "id": "4dd657bcc4dde633",
+            "id": "661e801fac912b18",
             "type": "leaf",
             "state": {
               "type": "markdown",
               "state": {
                 "file": "Others/latency_control_design.md",
-                "mode": "preview",
+                "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
@@ -179,8 +179,9 @@
       "command-palette:打开命令面板": false
     }
   },
-  "active": "4dd657bcc4dde633",
+  "active": "661e801fac912b18",
   "lastOpenFiles": [
+    "Others/latency_control_design.md",
     "Rust/tracing-让Rust程序开口说话.md",
     "Rust/anyhow-vs-thiserror-应用与库的错误处理选择.md",
     "Rust/Rust错误处理-让错误成为你的盟友.md",
@@ -225,7 +226,6 @@
     "Linux/i3 配置代理.md",
     "Rust/使用 fuppaftp crate.md",
     "Rust/使用 ftp Crate.md",
-    "Python/Auto-editor.md",
-    "区块链/Rust 单机版区块链.md"
+    "Python/Auto-editor.md"
   ]
 }

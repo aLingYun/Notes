@@ -59,12 +59,13 @@
 | TLC 时序 | tR=45µs，tPROG=335µs（3-pass 总时间），tBERS=7ms | C=1 也能稳态追平 Host 写 |
 | 编程能力 | 支持 6-plane program；不支持 program suspend | 原子操作边界；GC 只能在 WL 边界让出 |
 | 擦除能力 | 支持 multi-plane erase | 一个 VB 擦除 = 每 CE 一次 5~7ms，可跨 CE 并行 |
+| NAND DMA | 每 16KB 搬运 = 35µs（约 457MB/s）；多 CE 共享同一 DMA 通道 | 所有 NAND 操作耗时 = DMA + 核时间；DMA 时间不随 CE 数缩放，成为全局瓶颈 |
 | Host 接口 | HS400，实际约 350MB/s | 建映射周期 8MB ≈ 23ms |
 | 容量 / OP | 用户区 91%，OP 9%；OP 另有用途 | 可用 FREE 池约 13~18 个 VB |
 | L2P 粒度 | 4KB | 每 4KB 单元一条映射 |
 | 映射表层级 | L1 存 Host data 的 PBA；L2 存 L1 的 PBA；L3 存 L2 的 PBA；L1/L2 每页 4KB、1024 条 | 建映射成本由触及的 L1 页数决定 |
 | 映射表存储 | SLC | map 读 22µs、写 77µs |
-| map 写回方式 | L1/L2 合并 program，尽量 16KB×6-plane | 随机建映射从 ~135ms 降到 ~10~15ms 的关键 |
+| map 写回方式 | L1/L2 合并 program，尽量 16KB×6-plane | 随机建映射从 ~135ms 降到 ~47~50ms（含 DMA）的关键 |
 | gather buffer | 16KB = 2048 × 8B（LBA 4B + PBA 4B） | 恰好等于一个 16KB NAND 页 |
 | temp buffer | 2000×4KB 的逻辑地址（4KB 单元） | 建映射时限的唯一来源 |
 | 建映射实测 | 3.5ms（顺序）~ 135ms（全随机） | 当前唯一硬冲突 |
@@ -115,28 +116,59 @@
 
 ### 5.1 每 CE 的理论吞吐
 
-| 操作 | 粒度 | 时间 | 吞吐（每 CE） |
-|---|---|---|---|
-| SLC 6-plane program | 96KB | 77µs | ≈ 1.25GB/s |
-| TLC CE-WL program | 288KB | 335µs | ≈ 860MB/s |
-| SLC 6-plane read | 96KB | 22µs | ≈ 4.4GB/s |
-| TLC CE-WL read（3 次 multi-plane） | 288KB | 135µs | ≈ 2.1GB/s |
-| Multi-plane erase | 1 VB / CE | 5~7ms | 可跨 CE 并行 |
+| 操作 | DMA 时间 | NAND 核时间 | 合计 | 吞吐（每 CE） |
+|---|---|---|---|---|
+| SLC 6-plane program（96KB） | 6×35 = 210µs | 77µs | 287µs | ≈ 334MB/s |
+| SLC 6-plane read（96KB） | 210µs | 22µs | 232µs | ≈ 414MB/s |
+| TLC CE-WL program（288KB，18 页） | 18×35 = 630µs | 335µs | 965µs | ≈ 298MB/s |
+| TLC CE-WL read（288KB，3 次读） | 3×210 = 630µs | 3×45 = 135µs | 765µs | ≈ 376MB/s |
+| map 16KB 页写 | 35µs | 77µs | 112µs | — |
+| map 16KB 页读 | 35µs | 22µs | 57µs | — |
+| Multi-plane erase | 0 | 5~7ms | 5~7ms | 可跨 CE 并行 |
+
+> DMA 模型：每 16KB 搬运 35µs（约 457MB/s），同一 CE 上 DMA 与核时间（tR/tPROG）串行；多平面操作只是把多次 16KB DMA 合并执行，总搬运时间不变。
 
 ### 5.2 建映射周期与 temp 预算
 
 - 建映射周期：2048×4KB = 8MB，350MB/s 下约 **23ms** 一次。
 - temp buffer 预算：2000×4KB ≈ 7.8MB，350MB/s 下约 **22ms** 填满。
-- 结论：**build 的硬时限约 22ms，实用目标 ≤ 10ms**。
+- 注意：这两个时间都以“Host 持续以接口速率写入”为前提。DMA 修正后 build 本身（C=1 随机）约 **47~50ms**，已超过 22ms，因此稳态可持续速率必须低于接口速率（见 5.4），temp 的硬约束改写为 `R_host × T_build ≤ 7.8MB`（见 6.1）。
 
-### 5.3 结论：瓶颈排序
+### 5.3 结论：瓶颈排序（DMA 修正后）
 
-1. **Mapping Build 的随机度依赖**：3.5~135ms，与 22ms 预算冲突（唯一硬冲突）。
-2. **缓冲借用冲突**：GC transit 288KB 与 write/read/gather/map 四个缓冲的共存问题。
-3. **erase 内联风险**：若擦除进入 Host 写关键路径，直接打穿延迟预算（需预擦除池）。
-4. **FREE VB 水线**：仅 OP=9% 且坏块预留较多时偏紧。
+1. **共享 DMA 通道（约 457MB/s）是全局瓶颈**：每 8MB Host 数据的通道时间固定，不随 CE 数减少；Host+GC 全随机时每 8MB 需约 125ms 通道时间（见 5.4），多 CE 只摊薄核时间部分，收益有限。
+2. **Mapping Build 的随机度依赖**：随机 build ≈ 47~50ms（C=1，含 DMA），同时是通道流量的最大消费者之一，仍是延迟与 temp 的硬冲突来源。
+3. **缓冲借用冲突**：GC transit 288KB 与 write/read/gather/map 四个缓冲的共存问题。
+4. **erase 内联风险**：若擦除进入 Host 写关键路径，直接打穿延迟预算（需预擦除池）。
+5. **FREE VB 水线**：仅 OP=9% 且坏块预留较多时偏紧。
 
-NAND 带宽本身不是瓶颈：C=1 时 Host 写 + GC 搬移 + map 维护的总负载约 85%~90%，C=2/4 非常宽裕。
+### 5.4 可持续速率推算过程（含 DMA）
+
+**第 1 步：单次操作能力**（见 5.1 表）。
+
+**第 2 步：把每 8MB（8192KB）Host 数据的消耗拆成“通道（DMA）时间”和“核时间”两部分**。共享 DMA 通道已确认，因此通道时间不随 CE 数缩放，核时间随 CE 数并行（除以 C），CPU 不随 CE 缩放：
+
+| 消耗者（每 8MB） | 通道 DMA 时间（共享，不随 C 缩放） | 核时间（随 C 缩放） |
+|---|---|---|
+| Host 写 SLC | 8192KB → 512 × 35µs = **17.92ms** | 85.33 × 77µs = **6.57ms** |
+| GC 搬移 | 读 8MB + 写 8MB = **35.84ms** | 读 85.33 × 22µs + 写 28.44 × 335µs = **11.41ms** |
+| 建映射（每轮，全随机） | 读 map 8MB + 写 map 8MB = **35.84ms** | 读 1.88ms + 写 6.57ms = **8.45ms** |
+| 建映射（每轮，顺序） | ≈ **0.1ms** | ≈ 0.1ms |
+
+CPU：每轮 build 3~6ms（不随 C 缩放）。
+
+**第 3 步：可持续速率 = 8MiB / 每 8MB 总时间，再与接口速率取小：**
+
+```
+T_per_8MB(C) = DMA_total（不随 C 缩放）+ core_total / C + CPU_total
+R_sust(C) = min(接口 350MB/s, 8MiB / T_per_8MB(C))
+```
+
+其中 DMA_total 与 core_total 按 α 加权：α = GC 速率 / Host 速率（GC 空闲 α=0，同速 α=1）。C=1 全随机同速示例：DMA 17.92+35.84+2×35.84 = 125.44ms + 核 34.88ms + CPU 6~12ms ≈ 166~172ms/8MB → 8/166 ≈ **47MB/s**。
+
+**第 4 步：结果表见 12.2（按共享 DMA 通道计算）。** 多 CE 只摊薄核时间部分，全随机场景 C=1→C=4 的收益仅约 20%。
+
+**第 5 步：用于 30ms 准入预算**：`预算 = R_sust × 30ms × 安全系数(80%~90%)`。
 
 ---
 
@@ -145,10 +177,10 @@ NAND 带宽本身不是瓶颈：C=1 时 Host 写 + GC 搬移 + map 维护的总�
 ### 6.1 建映射时限（temp 不溢出）
 
 ```
-T_build ≤ 2000×4KB / R_host
+T_build × R_host ≤ 2000×4KB ≈ 7.8MB
 ```
 
-即 build 忙窗口必须小于 Host 以持续写速填满 temp buffer 的时间（约 22ms）。若 T_build 超限，必须拆分、限速或把合并移出关键路径。
+共享 DMA 通道下，随机 build 的通道时间（35.84ms）不随 C 缩放，核时间被 CE 摊薄，因此 C=1/2/4 的 build 分别约 47~50 / 43~46 / 41~44ms，允许的瞬时 R_host 约 156 / 170 / 180MB/s。所有稳态可持续速率（12.2）均低于对应值，因此稳态 temp 不会满；build 期间若 Host 以接口全速突发仍会溢出，由 90% 水位门禁拦截。
 
 ### 6.2 FREE VB 不枯竭
 
@@ -161,7 +193,7 @@ EMERGENCY 水线 ≥ 最坏 GC 响应时延 × R_host / HVB容量 + 2
 
 ### 6.3 单命令延迟上界
 
-任何内联原子 NAND 操作（TLC CE-WL program 335µs、erase 5~7ms）不得超过 Host 命令延迟预算；超预算只能靠多 CE 交错规避，不能靠抢占（NAND 不支持 program suspend）。
+任何内联原子 NAND 操作（TLC CE-WL program 含 DMA 约 965µs、erase 5~7ms）不得超过 Host 命令延迟预算；超预算只能靠多 CE 交错规避，不能靠抢占（NAND 不支持 program suspend）。
 
 ---
 
@@ -186,14 +218,14 @@ GC 的让出点只允许在 WL program 边界；Mapping Build 的让出点在 ma
 | GC_URGENT | 7 | 高强度 GC，可进入 Mode A（借 write cache） |
 | GC_EMERGENCY | 5 | 前台 GC + Host 限速（设计目标：不触发） |
 
-EMERGENCY=5 的依据：C=1 整块搬移约 285ms（TLC 写 238ms + 读 47ms，擦除已并行化），期间 Host 写约 0.5 个 HVB，加 1 个在写 HVB、1 个 GC target、1 个安全位。
+EMERGENCY=5 的依据（共享 DMA 通道）：整块搬移响应随 C 增大（C=1 ≈ 1.18s，C=2 ≈ 2.08s，C=4 ≈ 3.9s，通道时间随容量翻倍、核时间被 CE 摊薄）。期间 Host 按准入上限（约 283MB/s）写入的 HVB 数基本不变（约 1.4~1.7 个），加 1 个在写 HVB、1 个 GC target、1 个安全位 → 约 4.4~4.7，取 5。若准入上限允许 350MB/s 突发，应取 6。
 
 ### 7.3 快环：temp buffer 水位（约束 build 忙窗口）
 
 - 每满 2048×4KB 触发 build；build 期间监控 temp 水位。
 - 水位 > 60%：build 抢占优先级提升，GC 立即让出，build 不再让出给 Host 写。
 - 水位 > 90%：Host 写节流（延迟接受新写命令）。
-- 6-plane 合并生效后，全速随机场景的 temp 峰值约 66%，意味着此时 build 处于“不让出”档属预期行为；顺序场景峰值仅约 15%。
+- 6-plane 合并生效后（含 DMA），C=1 仅 Host 全随机稳态下 temp 峰值约 69%（1375/2000），顺序场景约 15%；build 期间若 Host 突发到接口全速仍会溢出，由 90% 门禁拦截。
 
 ---
 
@@ -210,10 +242,13 @@ EMERGENCY=5 的依据：C=1 整块搬移约 285ms（TLC 写 238ms + 读 47ms，�
 
 要点：
 
-- Mode A 从 write cache 借 48KB，Host 退到 4-plane program（64KB）；NAND 有富余，吞吐几乎不掉。
-- Mode B 用 3-plane TLC program（144KB/335µs ≈ 430MB/s），保住 Host 全速 6-plane。
+- Mode A 从 write cache 借 48KB，Host 退到 4-plane program（64KB，含 DMA 约 217µs/次 ≈ 295MB/s）；NAND 有富余时吞吐影响很小。
+- Mode B 用 3-plane TLC program（144KB：DMA 9×35 = 315µs + 335µs = 650µs，≈ 222MB/s），保住 Host 全速 6-plane（≈ 334MB/s）。
+- GC 6-plane 满条带能力（288KB / 965µs）≈ 298MB/s。
 - 任何 Mapping Build 请求到达 → GC 在 WL 边界暂停、归还借用，build 用完整 gather + map 跑完，GC 再按当前水位恢复 A 或 B。
-- read cache 在 GC 期间被借走，Host 读直通 NAND（45µs 级）；如需保读缓存，可把 transit 降到 240KB、GC 用 5-plane。
+- read cache 在 GC 期间被借走，Host 读直通 NAND（单页读含 DMA 约 57µs 级）；如需保读缓存，可把 transit 降到 240KB、GC 用 5-plane。
+
+> 共享 DMA 通道下，Mode A/B 的“并行”收益主要来自核时间重叠（一个 CE 在 tPROG/tR 时另一个 CE 可被通道服务），通道本身仍是串行的；Host 写与 GC 的通道流量按 5.4 的表叠加。
 
 ---
 
@@ -239,19 +274,19 @@ EMERGENCY=5 的依据：C=1 整块搬移约 285ms（TLC 写 238ms + 读 47ms，�
 T_build ≈ 触及的 L1 物理页数 × (读一页 + 写一页)
 ```
 
-阈值计算：只要触及约 180 个以上 L1 页（随机范围超过约 720MB 地址空间），build 就超过 22ms，temp 必然溢出。**随机场景下，把 map 就地折进 L1/L2/L3 若不做合并优化，在原理上守不住 temp 预算。**
+阈值计算（含 DMA）：每 16KB map 物理页读+写 ≈ 57+112 = 169µs，22ms 预算只够约 130 个物理页（约 520 个 L1 页、随机范围约 2GB 地址空间），超过即 temp 溢出风险。**随机场景下，把 map 就地折进 L1/L2/L3 若不做合并优化，在原理上守不住 temp 预算。**
 
-实测 135ms 与“逐页写回 2000 次 × 77µs ≈ 154ms”同量级，说明当前 build 大概率未真正走到 16KB×6-plane 合并，或 map 区域物理布局不允许把同一条带的 6 页凑齐。这是实现问题，不是架构问题。
+实测 135ms 与“逐页写回 2000 次 × 112µs ≈ 224ms”同量级（未合并 + 未打包），说明当前 build 大概率未真正走到 16KB×6-plane 合并，或 map 区域物理布局不允许把同一条带的 6 页凑齐。这是实现问题，不是架构问题。
 
 ### 10.2 合并 program 后的新账
 
-一次 build（8MB、2048 条全随机）触及约 2048 个 L1 页（4KB）= 约 500 个 16KB 物理页（4 合 1 打包）。按 6-plane 合并：
+一次 build（8MB、2048 条全随机）触及约 2048 个 L1 页（4KB）= 约 512 个 16KB 物理页（4 合 1 打包）。按 6-plane 合并（含 DMA）：
 
-- 写回：500 / 6 ≈ 84 次 6-plane program × 77µs ≈ **6.5ms**
-- 读取（6-plane 读，22µs/96KB）：84 次 ≈ **1.9ms**
-- 加 L2/L3、CPU 排序：总 **10~15ms**
+- 写回：512 / 6 ≈ 85.33 次 × 287µs ≈ **24.5ms**
+- 读取：85.33 次 × 232µs ≈ **19.8ms**
+- NAND 小计 ≈ 44.3ms + L2/L3 + CPU 排序 3~6ms → **47~50ms**
 
-15ms × 350MB/s ≈ 1312 个 4KB 单元，峰值约占 temp 的 66%。**C=1 持续随机写全速时，build 期间 Host 可以一直写，temp 不溢出、不门控，不出现几十 ms 级尖峰。**
+C=1 仅 Host 全随机稳态（约 110MB/s）下，build 期间 temp 峰值 ≈ 110MB/s × 50ms ≈ 5.5MB ≈ 1375 条（69%）。**注意：DMA 修正后随机 build 已超过 22ms 接口时限，稳态不溢出的前提是准入速率被压到可持续速率以下（见 5.4）；若 Host 以接口全速突发，temp 会溢出，必须靠水位门禁。**
 
 ### 10.3 落地要求
 
@@ -264,13 +299,15 @@ T_build ≈ 触及的 L1 物理页数 × (读一页 + 写一页)
 
 | 维度 | 方案 A：就地更新 + 6-plane 合并 + 门控 | 方案 B：journal 提交/合并解耦 |
 |---|---|---|
-| build 同步耗时 | 10~15ms（随机） | 0.5~2ms |
-| temp 峰值 | 约 66%（随机全速） | 约 10% |
+| build 同步耗时 | 47~50ms（随机，含 DMA） | 0.5~2ms |
+| temp 峰值 | 约 69%（C=1 稳态） | 约 10% |
 | 读路径 | 零改动，L1 即权威 | 需 RAM 索引 + 最多 1 次 SLC 读回溯 |
 | 电源丢失 | 无新增风险 | 需 journal 落盘后 ack + replay（rebuild 可兜底） |
 | 实现复杂度 | 低（修合并逻辑即可） | 中（新增 journal 区域、索引、恢复流程） |
 | 持续随机吞吐 | 相同（由 map 带宽决定） | 相同 |
 | 延迟平滑度 | 顺序场景好；随机场景靠门控 | 最优，突发吸收好 |
+
+> 共享 DMA 通道下 journal 的优势进一步放大：同步提交只消耗 16KB 通道流量（约 0.035ms），而就地合并每轮要 35.84ms 通道流量且不随 CE 缩放，这部分可以整体移到后台空闲期。
 
 ### 10.5 journal 方案细节（作为升级路径）
 
@@ -305,7 +342,7 @@ IDLE → SELECT → PREPARE → COPY（按 CE 逐 WL）→ RECYCLE → IDLE
 ### 11.3 victim 选择与 TLC→TLC
 
 - 统一按“无效页比例最高优先”，最小化搬移量与 WAF。
-- TLC→TLC 的读是 3 次 multi-plane read（135µs/CE-WL），用乒乓缓冲让读与写重叠；仅在无效比例足够高（建议 ≥50%）时做。
+- TLC→TLC 的读是 3 次 multi-plane read（含 DMA 约 765µs/CE-WL），用乒乓缓冲让读与写重叠；仅在无效比例足够高（建议 ≥50%）时做。
 - SLC→TLC 优先回收已写满的 HVB。
 
 ### 11.4 仲裁规则
@@ -329,15 +366,21 @@ IDLE → SELECT → PREPARE → COPY（按 CE 逐 WL）→ RECYCLE → IDLE
 
 可用 FREE ≈ 243 − 221（用户）− 2（系统区）− 2（预擦池）− X（坏块预留）≈ 18 − X。坏块率确认后回填 X，公式不变。
 
-### 12.2 可持续随机写速率（6-plane 合并生效后，估算）
+EMERGENCY 的推导见 7.2：若准入上限允许 350MB/s 突发，EMERGENCY 应取 6。
+
+### 12.2 可持续速率（DMA 修正后、共享 DMA 通道，6-plane 合并生效，估算）
 
 | 场景 | C=1 | C=2 | C=4 |
 |---|---|---|---|
-| 持续随机写（仅 Host） | ~350MB/s（map 占 ~60% 预算） | 350MB/s | 350MB/s |
-| Host 随机 + GC 同速 | 各 ~170MB/s 或 GC 降速 | 各 ~350MB/s | 各 ~350MB/s |
-| 顺序写 | 350MB/s | 350MB/s | 350MB/s |
+| 仅 Host，顺序 | ~286MB/s | ~324MB/s | ~347MB/s |
+| 仅 Host，全随机 | ~110MB/s | ~122MB/s | ~129MB/s |
+| Host+GC 同速，顺序 | ~101MB/s | ~114MB/s | ~122MB/s |
+| Host+GC 同速，全随机 | **~47MB/s** | **~53MB/s** | **~56MB/s** |
 
-前提是合并确实做到 6-plane 粒度，需先用验证实验确认。
+- 推算过程见 5.4；前提：共享 DMA 通道（已确认）、6-plane 合并 100% 达成、4 合 1 打包、单 CE 上 DMA 与核时间串行。
+- 共享通道下 DMA 时间不随 CE 缩放，CE 并行只改善核时间部分，因此多 CE 收益有限（全随机场景 C=1→C=4 仅提升约 20%）。
+- Host+GC 全随机时，每 8MB 的通道时间为 125.4ms，占总时间约 75%~85%，系统处于 DMA-bound 状态。
+- 对应 30ms 准入预算（C=1/2/4）：Host+GC 全随机 ≈ 1.4/1.6/1.7MB 每窗口，仅 Host 全随机 ≈ 3.3/3.7/3.9MB，顺序 ≈ 8.6/9.7/10.4MB。预算建议乘 80%~90% 安全系数。
 
 ### 12.3 门控阈值
 
@@ -364,6 +407,8 @@ IDLE → SELECT → PREPARE → COPY（按 CE 逐 WL）→ RECYCLE → IDLE
 - program 次数 ≈ 触及页数 / 6 → 合并已生效；
 - 若 T_build 与触及页数近似线性，则“build 成本由 L1 散开程度决定”的模型成立，可持续速率表可用实测值回填。
 
+另需验证 **DMA 模型**：统计每次 NAND 操作的 DMA 页数与实测耗时，确认 35µs/16KB 是否成立（是否含命令/地址阶段开销），并确认多平面 DMA 是否可与其它 CE 的操作重叠。
+
 ---
 
 ## 14. 待确认事项
@@ -372,6 +417,7 @@ IDLE → SELECT → PREPARE → COPY（按 CE 逐 WL）→ RECYCLE → IDLE
 2. **Host 写延迟目标**（平均 / P99）：建议先测基线（P50/P99 直方图），起步预算写命令 P99 ≤ 2ms、读命令 P99 ≤ 1ms。
 3. **L1/L2 的 4KB 页在 16KB 物理页中的打包方式**（4 合 1）是否已确认，以及 map 区域当前是否已按 6-plane 条带分配。
 4. **电源丢失流程细节**：rebuild 的扫描范围与耗时，决定 journal 升级时的 replay/rebuild 分工。
+5. **DMA 时序实测**：35µs/16KB 是带宽型（按字节线性）还是每笔传输的固定开销？若是固定开销，合并成更大的 DMA 块能直接减少通道时间；多平面 DMA 是否可与其他 CE 的核时间重叠。
 
 ---
 
@@ -384,12 +430,16 @@ IDLE → SELECT → PREPARE → COPY（按 CE 逐 WL）→ RECYCLE → IDLE
 | 3 | 建映射实测 3.5~135ms，受随机度影响 | 定位根因（L1 页散开），提出 journal 提交/合并解耦方案 |
 | 4 | 顾虑 journal 的读路径回溯；mapping table 为 SLC | 给出 RAM 索引 + 合并滞后 ≤1 轮方案；对比后倾向就地更新 + 门控 |
 | 5 | L1/L2 合并 program（尽量 16KB×6-plane）；rebuild 恢复有效数据 | 定稿：就地更新 + 保证 6-plane 合并 + 水位门控为当前路线，journal 作为升级路径（电源丢失障碍已解除） |
+| 6 | 30ms 内限收 Host data（参考 FREE VB 与 temp 水线）；GC 借 write cache，build 不全占 table cache | 定稿准入控制 + 缓冲切分（GC 288KB 6-plane / build 80KB） |
+| 7 | 询问可持续速率计算方法 | 建立“每 8MB 资源账 + 速率公式”模型 |
+| 8 | 补充 NAND DMA：每 16KB = 35µs | 全部时序与速率表按 DMA 修正重算；C=1 下 NAND+DMA 成为上限 |
+| 9 | 补充：多 CE 共享同一 DMA 通道 | 速率表按共享通道重算：CE 并行收益大幅缩水，DMA 通道成为全局瓶颈，EMERGENCY 水线不变 |
 
 ---
 
 ## 16. 结论
 
-1. NAND 带宽不是瓶颈，Mapping Build 的随机度依赖（3.5~135ms）与 temp 预算（22ms）是唯一硬冲突。
-2. **当前路线（推荐先实施）**：就地更新 + 保证 16KB×6-plane 合并 program + temp 水位门控 + 预擦除池。修复合并逻辑后，随机 build 从 ~135ms 降到 10~15ms，temp 峰值约 66%，读路径零改动，无需新增电源丢失处理。
-3. **升级路线**：若产品对随机写延迟尖峰有硬指标，把“合并”降级为后台任务、同步只留 journal 落盘，rebuild 兜底 + replay 快速恢复，升级成本小。
-4. 所有数值参数（水线、速率表、门控阈值）以验证实验的实测值为准，公式不变。
+1. 共享 DMA 通道（≈457MB/s）是全局瓶颈：Host+GC 全随机时每 8MB 需约 125ms 通道时间，C=2/4 只摊薄核时间部分，吞吐仅比 C=1 提升约 10~20%。map 流量（含 GC 时每 8MB 共 32MB）是最大的通道消费者，减少 map 搬移量、提高 DMA 合并效率的优化优先级最高。
+2. **当前路线（推荐先实施）**：就地更新 + 保证 16KB×6-plane 合并 program + temp 水位门控 + 预擦除池 + 30ms 准入控制。随机 build 从 ~135ms 降到 ~47~50ms（含 DMA），稳态可持续速率与准入预算见 12.2。
+3. **升级路线**：若产品对随机写延迟尖峰有硬指标，把“合并”降级为后台任务、同步只留 journal 落盘（1 次 16KB program 含 DMA 约 112µs），rebuild 兜底 + replay 快速恢复，升级成本小。
+4. 所有数值参数（水线、速率表、门控阈值、30ms 准入预算）以验证实验的实测值为准（含 DMA 实测），公式不变。
