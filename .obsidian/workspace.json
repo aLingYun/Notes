@@ -13,12 +13,12 @@
             "state": {
               "type": "markdown",
               "state": {
-                "file": "Others/latency_control_design.md",
+                "file": "Others/如何看Vt图.md",
                 "mode": "source",
                 "source": false
               },
               "icon": "lucide-file",
-              "title": "latency_control_design"
+              "title": "如何看Vt图"
             }
           }
         ]
